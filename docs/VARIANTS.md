@@ -107,8 +107,8 @@ this in both directions.
 Rules common to all three:
 
 - **Pull requests are verification only.** No RPM builds, no image builds, no
-  pushes, no signing on PRs. Build jobs are gated
-  `if: github.event_name == 'workflow_dispatch'`.
+  pushes, no signing on PRs. Full builds require an explicit manual dispatch
+  or a trusted push to `main` after merge.
 - **Publication is manual-dispatch only and doubly gated**: the `publish`
   input (default `no`) **and** zero open gates in `variants/<variant>.json`.
   The publish steps run `scripts/select-variant.py <variant>
@@ -121,9 +121,24 @@ Rules common to all three:
   images are signed/verified with the repo's keyless OIDC identity.
 - The variant workflows **never compile RPMs**: they consume the artifact
   built once by `build-shared-rpms.yml` and verify its provenance (same repo,
-  same commit, shared workflow path, successful dispatch) and content (strict
-  checksums, `tessel-commit.txt == TESSEL_REF`, patch inputs/components and
-  builder blobs byte-identical to this commit's reviewed files).
+  same commit, shared workflow path, successful dispatch for manual builds;
+  same-run successful shared RPM dependency for automatic builds) and content
+  (strict checksums, `tessel-commit.txt == TESSEL_REF`, patch inputs/components
+  and builder blobs byte-identical to this commit's reviewed files).
+
+### Automatic proof builds after merge
+
+The shared RPM workflow can also be called by a variant workflow on a push to
+`main`. Each variant's scoped workflow PR enables its own unfiltered `main`
+push trigger: verify the pinned base and full test suite, call the existing
+shared RPM workflow at the same commit with its own overlay, then build and
+validate the image from that same run's RPM artifact. The PR scope checks
+remain in place on PRs and manual dispatches; a main push tests the already
+merged commit. The automatic builds do not publish or sign derived images.
+The AMD automatic proof uses the verified `bazzite-dx:45.20261125` snapshot
+`ghcr.io/ublue-os/bazzite-dx@sha256:c61f3499be1fa03c2351332907cfde9500a2baaf77e714da3c168a49d33e8a08`;
+NVIDIA-open retains its reviewed pinned base. Manual AMD dispatch still
+requires an explicit base input. No publication gates are closed by this.
 
 ### Building a variant (manual dispatch)
 
