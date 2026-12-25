@@ -109,11 +109,14 @@ Rules common to all three:
 - **Pull requests are verification only.** No RPM builds, no image builds, no
   pushes, no signing on PRs. Full builds require an explicit manual dispatch
   or a trusted push to `main` after merge.
-- **Publication is manual-dispatch only and doubly gated**: the `publish`
-  input (default `no`) **and** zero open gates in `variants/<variant>.json`.
-  The publish steps run `scripts/select-variant.py <variant>
-  --require-publishable`, which **fails loudly listing every open gate** while
-  any remain. Closing a gate is a reviewed variant-config change.
+- **Experimental publication is authorized for successful main builds** once
+  enabled by the variant's scoped publication workflow change. Manual dispatch
+  defaults to `publish=no`; `publish=experimental` is also available on `main`.
+  Experimental publication permits only the explicitly reviewed open gate
+  descriptions in that variant workflow; any new or changed gate fails closed.
+  The original `publish=yes` path still requires zero open gates via
+  `scripts/select-variant.py <variant> --require-publishable`. All open gates
+  remain recorded. There is no automatic stable or latest tag.
 - **All actions are pinned to full commit SHAs**; the Tessel source pin
   (`TESSEL_REF`) is a fixed 40-hex commit at workflow level with no dispatch
   override; base images are Cosign-verified where the pre-matrix workflow did
@@ -126,7 +129,7 @@ Rules common to all three:
   (strict checksums, `tessel-commit.txt == TESSEL_REF`, patch inputs/components
   and builder blobs byte-identical to this commit's reviewed files).
 
-### Automatic proof builds after merge
+### Automatic experimental builds after merge
 
 The shared RPM workflow can also be called by a variant workflow on a push to
 `main`. Each variant's scoped workflow PR enables its own unfiltered `main`
@@ -134,11 +137,24 @@ push trigger: verify the pinned base and full test suite, call the existing
 shared RPM workflow at the same commit with its own overlay, then build and
 validate the image from that same run's RPM artifact. The PR scope checks
 remain in place on PRs and manual dispatches; a main push tests the already
-merged commit. The automatic builds do not publish or sign derived images.
-The AMD automatic proof uses the verified `bazzite-dx:45.20261125` snapshot
+merged commit. Once the variant's experimental publication change is merged,
+a successful build is rechunked if required, linted again, uploaded under
+`build-<run-id>-<attempt>`, Cosign-signed and verified by immutable digest.
+Only a signed build of the current `main` head may advance `:experimental`.
+No PR builds publish. The moving tag is for hardware testing, not a stable
+release. The image job serializes publication by variant to prevent tag rollback.
+The AMD automatic experimental build uses the verified `bazzite-dx:45.20261125` snapshot
 `ghcr.io/ublue-os/bazzite-dx@sha256:c61f3499be1fa03c2351332907cfde9500a2baaf77e714da3c168a49d33e8a08`;
 NVIDIA-open retains its reviewed pinned base. Manual AMD dispatch still
-requires an explicit base input. No publication gates are closed by this.
+requires an explicit base input; experimental publication must use the reviewed
+snapshot. No stable release gates are closed by this.
+
+The workflow sets and checks the OCI project-license label
+`Apache-2.0 AND GPL-3.0-or-later`, based on [Bazzite's Apache-2.0 license](https://github.com/ublue-os/bazzite/blob/main/LICENSE)
+and the pinned [Tessel Cargo manifest](https://github.com/GloriousEggroll/tessel-desktop/blob/5d36a30686be00f3404bf004bde354a5a0107844/Cargo.toml).
+This describes the two upstream projects, not an exhaustive license audit of
+Fedora or every included package. Existing license notices, source pins,
+patches and build recipes are retained. No stable licensing gate is closed.
 
 ### Building a variant (manual dispatch)
 
@@ -154,7 +170,9 @@ requires an explicit base input. No publication gates are closed by this.
      Cosign-verifies it. Never invent a digest. (NVIDIA uses the reviewed pin
      in the workflow env.)
    - `publish`: leave `no` for a local proof build (image stays on the
-     runner). `yes` additionally requires zero open gates (see below).
+     runner). `experimental` publishes a signed test image from `main` under
+     the reviewed experimental policy; `yes` retains the original all-gates
+     check and otherwise uses the same experimental tag.
 3. The image job assembles the build context **from the variant config**
    (`system_files_allowlist` + `shared_payloads` in `variants/<variant>.json`),
    builds, runs `bootc container lint`, queries key packages, checks the
@@ -162,10 +180,13 @@ requires an explicit base input. No publication gates are closed by this.
    image via both launch paths (`/etc/environment.d/...` and
    `/etc/environment`).
 
-## Open gates (publication blockers)
+## Open gates (full-publication / stable-release blockers)
 
-Open gates live in `variants/<variant>.json` (`open_gates`) and block publish
-fail-loud until closed by reviewed changes. Current gates include:
+Open gates live in `variants/<variant>.json` (`open_gates`) and continue to
+block the original `publish=yes` path until closed by reviewed changes.
+For experimental testing only, the workflow recognizes the exact reviewed
+text of existing gates; new or modified gate descriptions require review
+before experimental publication, too. Current gates include:
 
 - **AMD base image digest unknown** — explicit required input; maintainer must
   supply and Cosign-verify it (`amd`).
