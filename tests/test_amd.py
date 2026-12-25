@@ -768,6 +768,41 @@ class AmdWorkflowTests(unittest.TestCase):
                       'sha256sum --strict -c SHA256SUMS', 'builder-blobs.txt', 'patch-inputs.sha256'):
             self.assertIn(check, provenance)
 
+    def test_experimental_gate_accepts_only_exact_reviewed_descriptions(self):
+        wf = yaml.safe_load(WORKFLOW)
+        step = next(s for s in wf["jobs"]["image"]["steps"]
+                    if s.get("name", "").startswith("Experimental publication gate"))
+        config = json.loads((ROOT / "variants/amd.json").read_text())
+        gates = config["open_gates"]
+        cases = (
+            (gates, True),
+            (gates[1:], True),
+            ([], True),
+            (gates + ["new-gate: review required"], False),
+            ([gates[0] + " changed", *gates[1:]], False),
+            ({"unexpected": "structure"}, False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            variants = Path(tmp) / "variants"
+            variants.mkdir()
+            for candidate, expected in cases:
+                with self.subTest(candidate=candidate):
+                    (variants / "amd.json").write_text(json.dumps({"open_gates": candidate}))
+                    result = subprocess.run(["bash", "-c", step["run"]], cwd=tmp,
+                                            env=dict(os.environ, VARIANT="amd"),
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_experimental_publish_rechunks_and_checks_license(self):
+        wf = yaml.safe_load(WORKFLOW)
+        steps = wf["jobs"]["image"]["steps"]
+        build = next(s["run"] for s in steps if s.get("name", "").startswith("Build and validate"))
+        rechunk = next(s["run"] for s in steps if s.get("name", "").startswith("Rechunk"))
+        self.assertIn("org.opencontainers.image.licenses=Apache-2.0 AND GPL-3.0-or-later", build)
+        self.assertIn('."org.opencontainers.image.licenses" == "Apache-2.0 AND GPL-3.0-or-later"', rechunk)
+        self.assertIn('(has("rpmostree.inputhash") | not)', rechunk)
+        self.assertIn('container lint', rechunk)
+
     def test_publish_gated(self):
         self.assertIn("inputs.publish == 'yes'", WORKFLOW)
         self.assertIn("--require-publishable", WORKFLOW)
