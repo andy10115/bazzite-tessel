@@ -1,6 +1,8 @@
 name: Build Bazzite Tessel NVIDIA-open (variant matrix)
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     paths:
@@ -45,9 +47,11 @@ on:
 #     suite). No RPM or image builds run on PRs; nothing is published.
 #   - PURE shared or amd PRs intentionally do NOT run this workflow. A MIXED
 #     PR triggers it via its NVIDIA paths and the scope guard REJECTS it.
-#   - The `image` job is manual workflow_dispatch only. It consumes the RPM
-#     artifact built ONCE by build-shared-rpms.yml (required rpm_run_id input,
-#     provenance- and content-verified) and builds the ...-nvidia-open image
+#   - On a push to main, call the shared RPM workflow at this same commit
+#     with the selected variant, then consume its same-run artifact. Manual
+#     dispatch still consumes a successful shared RPM run by rpm_run_id.
+#     In both cases the artifact is provenance- and content-verified and the
+#     `image` job builds the ...-nvidia-open image
 #     locally. The RPM build logic is never duplicated here.
 #   - Publication happens only behind explicit gates: the `publish` input
 #     (default "no") AND variants/nvidia-open.json open_gates — the publish
@@ -64,7 +68,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: bazzite-tessel-nvidia-open-build
+  # Isolate every full build so consecutive merges cannot cancel queued builds.
+  group: bazzite-tessel-nvidia-open-build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -72,6 +77,7 @@ env:
   # Fixed Tessel source pin — full 40-hex commit, NOT a moving branch/tag.
   TESSEL_REF: "5d36a30686be00f3404bf004bde354a5a0107844"
   VARIANT: "nvidia-open"
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || 'no' }}
   # Digest-pinned NVIDIA base. Do not move without re-verifying the Cosign
   # signature against keys/bazzite-cosign.pub.
   BASE_IMAGE: "ghcr.io/ublue-os/bazzite-dx-nvidia@sha256:809a5effbc0135066f0abf05d8d289b8f69577d9cb21e7bf1455fa6f083fa418"
@@ -91,7 +97,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y skopeo jq patch
       - name: Install Cosign
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: 'v3.1.3'
@@ -99,8 +105,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/select-variant.py "$VARIANT" > /dev/null
-      - name: Verify pinned base image (dispatch only)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify pinned base image (full builds)
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         run: |
           set -euo pipefail
           # Bazzite signs with --new-bundle-format=false; verify against the
@@ -109,6 +115,8 @@ jobs:
           skopeo inspect "docker://$BASE_IMAGE" | jq -e '.Labels["containers.bootc"] == "1"'
           echo "Verified base: $BASE_IMAGE" >> "$GITHUB_STEP_SUMMARY"
       - name: Scope guard — reject shared/amd path changes vs PR base (nvidia-open scope)
+        # The scope guard applies to PRs/manual dispatch, not already-merged main pushes.
+        if: github.event_name != 'push'
         env:
           BASE_REF: ${{ inputs.base_ref || 'main' }}
         run: |
@@ -151,23 +159,37 @@ jobs:
             TESSEL_SPEC_REF="$TESSEL_SPEC_REF" \
             python3 -m unittest discover -s tests -v
 
-  image:
-    name: Build NVIDIA-open image (dispatch only; publish gated)
+  shared_rpms:
+    name: Build NVIDIA-open RPMs using shared workflow
     needs: verify
-    # Expensive hosted build: workflow_dispatch only, never on pull_request.
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-shared-rpms.yml
+    with:
+      variant: nvidia-open
+    permissions:
+      contents: read
+
+  image:
+    name: Build NVIDIA-open image (publish gated)
+    needs: [verify, shared_rpms]
+    # Manual builds use the explicit successful RPM run; automatic builds
+    # require the successful same-run shared RPM dependency. Never build on PRs.
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && needs.shared_rpms.result == 'skipped') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.shared_rpms.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: read
       actions: read
       # packages/id-token are only exercised by the publish-gated steps below
-      # (inputs.publish == 'yes' AND zero open gates); this job never runs on
+      # (manual dispatch, inputs.publish == 'yes' AND zero open gates); this job never runs on
       # pull_request events.
       packages: write
       id-token: write
     env:
-      RPM_RUN_ID: ${{ inputs.rpm_run_id }}
+      RPM_RUN_ID: ${{ github.event_name == 'push' && github.run_id || inputs.rpm_run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -180,13 +202,28 @@ jobs:
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: 'v3.1.3'
-      - name: Validate dispatch inputs
+      - name: Validate build inputs
         run: |
           set -euo pipefail
-          [[ "$RPM_RUN_ID" =~ ^[0-9]+$ && "$RPM_RUN_ID" != "$GITHUB_RUN_ID" ]] || {
-            echo "rpm_run_id must be a different numeric run ID" >&2; exit 1; }
+          [[ "$RPM_RUN_ID" =~ ^[0-9]+$ ]] || { echo "RPM run ID must be numeric" >&2; exit 1; }
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              [[ "$RPM_RUN_ID" != "$GITHUB_RUN_ID" ]] || { echo "rpm_run_id must be a different numeric run ID" >&2; exit 1; }
+              ;;
+            push)
+              [[ "$GITHUB_REF" == "refs/heads/main" && "$RPM_RUN_ID" == "$GITHUB_RUN_ID" && "$PUBLISH" == "no" ]]
+              ;;
+            *) echo "Unexpected image build event: $GITHUB_EVENT_NAME" >&2; exit 1 ;;
+          esac
           python3 scripts/select-variant.py "$VARIANT" > /dev/null
+      - name: Download same-run RPM artifact from shared workflow
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tessel-nvidia-open-f45-rpms
+          path: rpms-download
       - name: Download RPM artifact built once by build-shared-rpms.yml
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tessel-nvidia-open-f45-rpms
@@ -198,18 +235,33 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The artifact must come from this repository's shared RPM workflow,
-          # dispatched on the SAME commit, and must have succeeded.
+          # Same-repository, same-commit provenance is mandatory for both paths.
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RPM_RUN_ID")
-          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
-            .head_repository.full_name == $repo and
-            .repository.full_name == $repo and
-            .path == ".github/workflows/build-shared-rpms.yml" and
-            .event == "workflow_dispatch" and
-            .status == "completed" and .conclusion == "success" and
-            .head_sha == $sha
-          ' <<<"$run" >/dev/null || {
-            echo "RPM artifact provenance check failed for run $RPM_RUN_ID" >&2; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            # The artifact is in this run, after successful shared_rpms via
+            # needs. The local reusable workflow is pinned to this commit.
+            # The caller run is still in progress, so a completed-run check
+            # would be incorrect; the required job dependency is the gate.
+            [[ "$RPM_RUN_ID" == "$GITHUB_RUN_ID" && "$GITHUB_REF" == "refs/heads/main" ]]
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg path ".github/workflows/build-$VARIANT.yml" '
+              .head_repository.full_name == $repo and
+              .repository.full_name == $repo and
+              .path == $path and .event == "push" and
+              .head_branch == "main" and .head_sha == $sha
+            ' <<<"$run" >/dev/null || {
+              echo "Same-run RPM artifact provenance check failed for run $RPM_RUN_ID" >&2; exit 1; }
+          else
+            # Manual builds still require a successful separate shared dispatch.
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              .head_repository.full_name == $repo and
+              .repository.full_name == $repo and
+              .path == ".github/workflows/build-shared-rpms.yml" and
+              .event == "workflow_dispatch" and
+              .status == "completed" and .conclusion == "success" and
+              .head_sha == $sha
+            ' <<<"$run" >/dev/null || {
+              echo "RPM artifact provenance check failed for run $RPM_RUN_ID" >&2; exit 1; }
+          fi
           # Artifact-internal verification.
           commit=$(tr -d '[:space:]' < rpms-download/tessel-commit.txt)
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
@@ -310,18 +362,18 @@ jobs:
             "localhost/bazzite-tessel-$VARIANT:ci" -c \
             "grep -qxF 'GDK_WAYLAND_DISABLE=ext_background_effect_manager_v1' /etc/environment.d/90-tessel-gtk4-background-effects.conf && grep -qxF 'GDK_WAYLAND_DISABLE=ext_background_effect_manager_v1' /etc/environment && test -f /etc/skel/.config/gtk-4.0/colors.css"
           echo "Image built and validated locally: localhost/bazzite-tessel-$VARIANT:ci"
-          if [[ "${{ inputs.publish }}" != "yes" ]]; then
+          if [[ "$PUBLISH" != "yes" ]]; then
             echo "NOT pushed to any registry (publish=input no). Publication requires explicit maintainer approval."
           fi
       - name: Publication gate — fail loudly while open gates remain
-        if: inputs.publish == 'yes'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         run: |
           set -euo pipefail
           # Lists every open gate from variants/$VARIANT.json and exits 1 while
           # any remain. Closing a gate is a reviewed variant-config change.
           python3 scripts/select-variant.py "$VARIANT" --require-publishable
       - name: Authenticate GHCR before publishing
-        if: inputs.publish == 'yes'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCKER_CONFIG: ${{ runner.temp }}/ghcr-auth
@@ -334,7 +386,7 @@ jobs:
           jq -e '.auths["ghcr.io"].auth | type == "string" and length > 0' \
             "$DOCKER_CONFIG/config.json" >/dev/null
       - name: Rechunk if legacy OSTree metadata is inherited
-        if: inputs.publish == 'yes'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/ghcr-auth
         run: |
@@ -366,7 +418,7 @@ jobs:
               (has("ostree.commit") | not) and
               (has("rpmostree.inputhash") | not)'
       - name: Push immutable build
-        if: inputs.publish == 'yes'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/ghcr-auth
         run: |
@@ -383,7 +435,7 @@ jobs:
           fi
           printf 'PUBLISHED_IMAGE=%s\nPUBLISHED_DIGEST=%s\n' "$image" "$digest" >> "$GITHUB_ENV"
       - name: Sign, verify and promote immutable build
-        if: inputs.publish == 'yes'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/ghcr-auth
         run: |
@@ -411,5 +463,5 @@ jobs:
             echo "- Exact signed image: \`$image@$digest\`"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Remove temporary registry credentials
-        if: always() && inputs.publish == 'yes'
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'
         run: rm -f "$RUNNER_TEMP/ghcr-auth/config.json"
