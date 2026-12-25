@@ -24,8 +24,8 @@ Digest-pinned and Cosign-verified:
 `ghcr.io/ublue-os/bazzite-dx-nvidia@sha256:809a5effbc0135066f0abf05d8d289b8f69577d9cb21e7bf1455fa6f083fa418`
 
 Do not move this pin without re-verifying the signature against
-`keys/bazzite-cosign.pub`. Unlike the AMD variant (unknown digest, explicit
-input), this pin is known and reviewed — the asymmetry is deliberate explicit
+`keys/bazzite-cosign.pub`. Unlike AMD manual dispatch (explicit base input),
+this pin is fixed for both manual and automatic builds — deliberate explicit
 config.
 
 Tessel source pin: `5d36a30686be00f3404bf004bde354a5a0107844` (workflow-level
@@ -257,11 +257,15 @@ See [VARIANTS.md](VARIANTS.md#workflows). In short:
   `nvidia-open` rejects shared and amd paths in both directions, static
   checks, patch manifests, full test suite). No RPM or image builds run on PRs.
 - **RPM artifacts** are built once by `build-shared-rpms.yml` (dispatch,
-  `variant=nvidia-open`); this workflow never compiles RPMs.
-- **Image builds** are manual `workflow_dispatch` only: `build-nvidia-open.yml`
-  consumes the artifact (`rpm_run_id` input, provenance- and content-verified),
+  `variant=nvidia-open`); the variant workflow does not duplicate RPM logic.
+- **Image builds** run automatically on every push to `main`, calling the shared
+  RPM workflow at the same commit and consuming its same-run artifact. Manual
+  `workflow_dispatch` still takes a successful `rpm_run_id` input. Both paths
+  verify provenance and content before building.
+  The workflow
   builds `...-nvidia-open` locally, lints, and verifies the shared GTK4 fix
-  in-image. The image stays on the runner unless `publish=yes`.
+  in-image. Automatic builds stay on the runner; publication requires manual
+  dispatch with `publish=yes`.
 - **Publication** requires `publish=yes` **and** zero open gates
   (`scripts/select-variant.py nvidia-open --require-publishable` fails loudly
   listing every open gate while any remain).
