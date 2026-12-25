@@ -449,21 +449,31 @@ class WorkflowGuardTests(unittest.TestCase):
                 on_block = wf.get(True) or wf.get("on")
                 self.assertIn("pull_request", on_block)
 
-    def test_build_jobs_gated_to_workflow_dispatch(self):
-        """No RPM or image build may run on pull_request events."""
-        gated = {
-            ".github/workflows/build-shared-rpms.yml": ["rpms"],
-            ".github/workflows/build-amd.yml": ["image"],
-            ".github/workflows/build-nvidia-open.yml": ["image"],
-        }
-        for rel, jobs in gated.items():
+    def test_build_jobs_gated_to_dispatch_or_main_push(self):
+        """PR verification is cheap; full builds require dispatch or trusted main push."""
+        shared = self._workflow(WORKFLOWS[0])
+        self.assertEqual(
+            shared["jobs"]["rpms"].get("if"),
+            "(github.event_name == 'workflow_dispatch' && github.workflow_ref == format('{0}/.github/workflows/build-shared-rpms.yml@{1}', github.repository, github.ref)) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow_ref == format('{0}/.github/workflows/build-{1}.yml@refs/heads/main', github.repository, inputs.variant))",
+        )
+        for rel in WORKFLOWS[1:]:
             wf = self._workflow(rel)
-            for job_name in jobs:
-                with self.subTest(workflow=rel, job=job_name):
-                    self.assertEqual(
-                        wf["jobs"][job_name].get("if"),
-                        "github.event_name == 'workflow_dispatch'",
-                    )
+            jobs = wf["jobs"]
+            with self.subTest(workflow=rel):
+                if "shared_rpms" not in jobs:
+                    # Legacy manual-only variant until its scoped workflow PR merges.
+                    self.assertEqual(jobs["image"].get("if"), "github.event_name == 'workflow_dispatch'")
+                    continue
+                self.assertEqual(jobs["shared_rpms"].get("if"),
+                                 "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+                self.assertEqual(jobs["shared_rpms"]["uses"], "./.github/workflows/build-shared-rpms.yml")
+                self.assertEqual(jobs["shared_rpms"]["with"]["variant"], wf["env"]["VARIANT"])
+                self.assertEqual(jobs["shared_rpms"]["needs"], "verify")
+                self.assertEqual(jobs["image"]["needs"], ["verify", "shared_rpms"])
+                self.assertEqual(
+                    jobs["image"].get("if"),
+                    "!cancelled() && needs.verify.result == 'success' && ((github.event_name == 'workflow_dispatch' && needs.shared_rpms.result == 'skipped') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.shared_rpms.result == 'success'))",
+                )
 
     def test_publish_steps_gated_behind_publish_input(self):
         """Every push/sign/promote step must be gated on inputs.publish."""
@@ -474,7 +484,9 @@ class WorkflowGuardTests(unittest.TestCase):
                 run = step.get("run", "")
                 if any(marker in run for marker in markers):
                     with self.subTest(workflow=rel, job=job_name, step=step.get("name")):
-                        self.assertEqual(step.get("if"), "inputs.publish == 'yes'",
+                        expected = ("github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'"
+                                    if "shared_rpms" in wf["jobs"] else "inputs.publish == 'yes'")
+                        self.assertEqual(step.get("if"), expected,
                                          f"ungated publish step in {rel}: {step.get('name')}")
 
     def test_publication_gate_step_present(self):
@@ -502,13 +514,22 @@ class WorkflowGuardTests(unittest.TestCase):
                 text = (ROOT / rel).read_text()
                 self.assertNotIn("inputs.tessel_ref", text)
 
-    def test_no_push_trigger(self):
-        """Nothing may publish from a push event: no workflow has a push trigger."""
-        for rel in WORKFLOWS:
+    def test_push_triggers_only_on_main_for_variant_builds(self):
+        shared = self._workflow(WORKFLOWS[0])
+        shared_on = shared.get(True) or shared.get("on")
+        self.assertNotIn("push", shared_on)
+        self.assertTrue(shared_on["workflow_call"]["inputs"]["variant"]["required"])
+        for rel in WORKFLOWS[1:]:
             with self.subTest(workflow=rel):
                 wf = self._workflow(rel)
                 on_block = wf.get(True) or wf.get("on")
-                self.assertNotIn("push", on_block)
+                if "shared_rpms" in wf["jobs"]:
+                    self.assertEqual(on_block["push"], {"branches": ["main"]})
+                    gate = next(step for step in wf["jobs"]["image"]["steps"]
+                                if step["name"].startswith("Publication gate"))
+                    self.assertEqual(gate["if"], "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
+                else:
+                    self.assertNotIn("push", on_block)
 
     def test_nvidia_base_pin_in_workflow(self):
         text = (ROOT / ".github/workflows/build-nvidia-open.yml").read_text()
