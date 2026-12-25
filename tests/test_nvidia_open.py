@@ -672,8 +672,13 @@ class NvidiaWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(path, WORKFLOW)
 
-    def test_verify_only_on_pull_request(self):
-        self.assertIn("if: github.event_name == 'workflow_dispatch'", WORKFLOW)
+    def test_main_push_and_pr_verification(self):
+        wf = yaml.safe_load(WORKFLOW)
+        self.assertEqual((wf.get(True) or wf["on"])["push"], {"branches": ["main"]})
+        verify = next(step for step in wf["jobs"]["verify"]["steps"]
+                      if step.get("name", "").startswith("Verify pinned base image"))
+        self.assertEqual(verify["if"], "github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')")
+        self.assertIn("cosign verify --new-bundle-format=false --key keys/bazzite-cosign.pub", verify["run"])
 
     def test_scope_guard_uses_nvidia_scope(self):
         self.assertIn('VARIANT: "nvidia-open"', WORKFLOW)
@@ -699,6 +704,23 @@ class NvidiaWorkflowTests(unittest.TestCase):
         wf = yaml.safe_load(WORKFLOW)
         self.assertNotIn("rpms", wf.get("jobs", {}))
 
+    def test_automatic_and_manual_artifact_provenance(self):
+        wf = yaml.safe_load(WORKFLOW)
+        steps = wf["jobs"]["image"]["steps"]
+        same_run = next(step for step in steps if step.get("name", "").startswith("Download same-run RPM artifact"))
+        manual = next(step for step in steps if step.get("name", "").startswith("Download RPM artifact built once"))
+        self.assertEqual(same_run["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        self.assertEqual(same_run["with"], {"name": "tessel-nvidia-open-f45-rpms", "path": "rpms-download"})
+        self.assertEqual(manual["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(manual["with"]["run-id"], "${{ inputs.rpm_run_id }}")
+        provenance = next(step["run"] for step in steps if step.get("name", "").startswith("Verify artifact provenance"))
+        for check in ('.head_repository.full_name == $repo', '.repository.full_name == $repo',
+                      '.head_sha == $sha', '.path == $path and .event == "push"',
+                      '.head_branch == "main"', '.path == ".github/workflows/build-shared-rpms.yml"',
+                      '.event == "workflow_dispatch"', '.status == "completed" and .conclusion == "success"',
+                      'sha256sum --strict -c SHA256SUMS', 'builder-blobs.txt', 'patch-inputs.sha256'):
+            self.assertIn(check, provenance)
+
     def test_publish_gated(self):
         self.assertIn("inputs.publish == 'yes'", WORKFLOW)
         self.assertIn("--require-publishable", WORKFLOW)
@@ -712,11 +734,14 @@ class NvidiaWorkflowTests(unittest.TestCase):
                 run = step.get("run", "")
                 if any(m in run for m in ("podman push", "cosign sign", "skopeo copy")):
                     with self.subTest(job=job_name, step=step.get("name")):
-                        self.assertEqual(step.get("if"), "inputs.publish == 'yes'")
+                        self.assertEqual(step.get("if"), "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
 
     def test_pinned_actions(self):
         import re
         for uses in re.findall(r"uses: (\S+)", WORKFLOW):
+            if uses == "./.github/workflows/build-shared-rpms.yml":
+                # Local reusable workflow is taken from the same commit.
+                continue
             self.assertRegex(uses, r"@[0-9a-f]{40}$", f"unpinned action: {uses}")
 
     def test_context_assembly_config_driven(self):
