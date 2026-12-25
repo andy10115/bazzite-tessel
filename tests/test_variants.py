@@ -526,7 +526,7 @@ class WorkflowGuardTests(unittest.TestCase):
                 if "shared_rpms" in wf["jobs"]:
                     self.assertEqual(on_block["push"], {"branches": ["main"]})
                     gate = next(step for step in wf["jobs"]["image"]["steps"]
-                                if step["name"].startswith("Publication gate"))
+                                if step.get("name", "").startswith("Publication gate"))
                     self.assertEqual(gate["if"], "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
                 else:
                     self.assertNotIn("push", on_block)
