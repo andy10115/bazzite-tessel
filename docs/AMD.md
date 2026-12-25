@@ -158,12 +158,18 @@ RPM artifact once via `build-shared-rpms.yml` (`variant=amd`), then dispatch
 AMD paths run verification only (scope guard `amd` rejects shared and
 nvidia-open paths in both directions). Every push to `main` also invokes the
 shared RPM workflow for AMD at that commit and builds a local proof image from
-the same run's verified artifact, with publication disabled.
+the same run's verified artifact. Successful main builds publish the signed
+experimental image, after checking the reviewed gate descriptions and verifying
+its digest and signature. Manual dispatch defaults to no publication.
 
-## Open gates (publish blockers)
+## Open gates (full-publication / stable-release blockers)
 
-All gates are declared in `variants/amd.json` `open_gates` and block publish
-fail-loud via `scripts/select-variant.py amd --require-publishable`:
+The experimental publication policy does not close the gates below. It allows
+only the exact reviewed existing gate descriptions for hardware testing, with
+all build, license-label, rechunk, digest and signature checks still required.
+
+All gates are declared in `variants/amd.json` `open_gates` and block the full
+`publish=yes` path via `scripts/select-variant.py amd --require-publishable`:
 
 1. **base-image-digest** — publication review still required; the automatic proof
    snapshot is pinned, manual input stays explicit, and both are Cosign-verified.
