@@ -10,7 +10,7 @@ Covers, host-independently:
     core-graphics-override.patch, and the guarded idempotent fail-closed
     /etc/environment append (PYENVIRONMENT) functional matrix.
   * Both variant Containerfiles compose the fix from shared (no duplicates).
-  * Workflow guards: PR verify-only, dispatch-gated builds, publish steps
+  * Workflow guards: PR verify-only, trusted main builds, publish steps
     gated, pinned action SHAs, pinned TESSEL_REF.
 
 Run on Linux: python3 -m unittest discover -s tests -v
@@ -475,19 +475,43 @@ class WorkflowGuardTests(unittest.TestCase):
                     "!cancelled() && needs.verify.result == 'success' && ((github.event_name == 'workflow_dispatch' && needs.shared_rpms.result == 'skipped') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.shared_rpms.result == 'success'))",
                 )
 
-    def test_publish_steps_gated_behind_publish_input(self):
-        """Every push/sign/promote step must be gated on inputs.publish."""
+    def test_publish_steps_gated_behind_trusted_main_event(self):
+        """PRs/proof dispatches must never push, sign or promote."""
         markers = ("podman push", "cosign sign", "skopeo copy", "skopeo login")
         for rel in WORKFLOWS:
             wf = self._workflow(rel)
+            on_block = wf.get(True) or wf.get("on")
+            publish = on_block.get("workflow_dispatch", {}).get("inputs", {}).get("publish", {})
+            experimental = "experimental" in publish.get("options", [])
             for job_name, step in self._steps(wf):
                 run = step.get("run", "")
                 if any(marker in run for marker in markers):
                     with self.subTest(workflow=rel, job=job_name, step=step.get("name")):
-                        expected = ("github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'"
-                                    if "shared_rpms" in wf["jobs"] else "inputs.publish == 'yes'")
+                        # The variant PRs enable experimental independently.
+                        expected = ("github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.publish == 'experimental' || inputs.publish == 'yes')))"
+                                    if experimental else "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
                         self.assertEqual(step.get("if"), expected,
                                          f"ungated publish step in {rel}: {step.get('name')}")
+            if experimental:
+                self.assertEqual(publish["default"], "no")
+                self.assertEqual(wf["env"]["PUBLISH"],
+                                 "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'experimental' || inputs.publish || 'no' }}")
+                steps = wf["jobs"]["image"]["steps"]
+                names = [s.get("name", "") for s in steps]
+                verify = next(i for i, name in enumerate(names) if name.startswith("Build and validate"))
+                gate = next(i for i, name in enumerate(names) if name.startswith("Experimental publication gate"))
+                login = names.index("Authenticate GHCR before publishing")
+                self.assertLess(verify, gate)
+                self.assertLess(gate, login)
+                self.assertEqual(steps[gate]["if"], "github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == 'experimental'))")
+                self.assertEqual(wf["jobs"]["image"]["concurrency"]["queue"], "max")
+                sign = next(s["run"] for s in steps if s.get("name") == "Sign, verify and promote immutable build")
+                self.assertLess(sign.index("cosign verify"), sign.index("skopeo copy"))
+                self.assertIn('git/ref/heads/main', sign)
+                self.assertIn('[[ "$main_sha" == "$GITHUB_SHA" ]]', sign)
+                self.assertIn('"docker://$image:experimental"', sign)
+                self.assertNotIn('"docker://$image:stable"', sign)
+                self.assertNotIn('"docker://$image:latest"', sign)
 
     def test_publication_gate_step_present(self):
         for rel in (".github/workflows/build-amd.yml", ".github/workflows/build-nvidia-open.yml"):
@@ -527,7 +551,10 @@ class WorkflowGuardTests(unittest.TestCase):
                     self.assertEqual(on_block["push"], {"branches": ["main"]})
                     gate = next(step for step in wf["jobs"]["image"]["steps"]
                                 if step.get("name", "").startswith("Publication gate"))
-                    self.assertEqual(gate["if"], "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
+                    publish = on_block["workflow_dispatch"]["inputs"]["publish"]
+                    expected = ("github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'"
+                                if "experimental" in publish["options"] else "github.event_name == 'workflow_dispatch' && inputs.publish == 'yes'")
+                    self.assertEqual(gate["if"], expected)
                 else:
                     self.assertNotIn("push", on_block)
 
